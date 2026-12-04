@@ -3,7 +3,17 @@
    Reads the published Google Sheet CSV, filters/sorts client-side.
    ============================================================ */
 
-const SHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vSr7fJ8DueekLf9xh672BYHJ_8BUH26reOsA6GC1V7SSYG-2A-idNzu7r9JLQJhP7FlMd3iwvXCzbDE/pub?gid=53413515&single=true&output=csv";
+// The three published Google Sheet CSVs (main roster, legacy import,
+// attestation -- see below) are no longer fetched directly from the
+// browser. Some workplace networks (clinics/hospitals especially) block
+// consumer Google domains outright, which broke the directory completely
+// for anyone on one of those networks. A Netlify Function
+// (netlify/functions/provider-data.js) now fetches all three server-side
+// and hands them back as one JSON payload from our own domain, so the
+// browser never talks to docs.google.com itself. See that file for the
+// actual URLs -- keep both files' URLs in sync if a sheet is ever
+// re-published under a new link.
+const DATA_ENDPOINT = "/.netlify/functions/provider-data";
 
 // The old Wix directory, imported and reconciled once, published as its
 // own separate sheet tab/CSV (NOT mixed into the main sheet's Form
@@ -13,7 +23,6 @@ const SHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vSr7fJ8Du
 // with a real submission landing on the same row). Same column layout
 // as the main sheet (see COL below), so it's parsed with the same logic;
 // every row from this feed is treated as legacy, unconditionally.
-const LEGACY_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vSr7fJ8DueekLf9xh672BYHJ_8BUH26reOsA6GC1V7SSYG-2A-idNzu7r9JLQJhP7FlMd3iwvXCzbDE/pub?gid=1584016534&single=true&output=csv";
 
 // On/after this date the legacy feed is ignored entirely -- those ~90
 // imported-but-unconfirmed people simply stop appearing, rather than
@@ -27,7 +36,6 @@ const LEGACY_CUTOFF_DATE = new Date("2028-01-01T00:00:00");
 // question, not checkboxes, so normally exactly one value). Matched
 // against providers by normalized first+last name (not email -- not
 // every provider has one).
-const ATTESTATION_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4ADkkAjmT1fdA9q_EClvII0AAd3nQhvFlzf1H2wIJx2bJ_0qWaBQHLPOfdURXvmZdcypEQ-Arfrzf/pub?output=csv";
 
 // A provider's most recent attestation (or, for someone who's never
 // attested, see BOOTSTRAP_ATTESTATION_DATE below) is considered stale
@@ -267,38 +275,26 @@ function ageGroupsDisplay(value) {
   return value;
 }
 
-// Fetches text from a CSV URL, returning "" (never throwing) on failure.
-// Used for the two optional/supplementary feeds (legacy, attestations) so
-// a hiccup in either never takes down the whole directory; the required
-// main-sheet fetch is handled separately below since its failure should
-// surface as an error.
-async function fetchTextOrEmpty(url, label) {
-  try {
-    const res = await fetch(url, { cache: "no-store" });
-    if (!res.ok) {
-      console.error(label + " fetch failed with status " + res.status);
-      return "";
-    }
-    return await res.text();
-  } catch (err) {
-    console.error(label + " fetch failed:", err);
-    return "";
-  }
-}
-
 /* ---------------- Load + transform ---------------- */
 async function loadData() {
-  // All three sheets are independent published CSVs on separate Google
-  // endpoints, so there's no reason to wait on one before starting the
-  // next -- fetch them all in parallel rather than one after another.
-  const [mainText, legacyText, attestationText] = await Promise.all([
-    fetch(SHEET_CSV_URL, { cache: "no-store" }).then(res => {
-      if (!res.ok) throw new Error("Failed to load provider data: " + res.status);
-      return res.text();
-    }),
-    fetchTextOrEmpty(LEGACY_CSV_URL, "Legacy import"),
-    fetchTextOrEmpty(ATTESTATION_CSV_URL, "Attestation")
-  ]);
+  // Single same-origin request to our Netlify Function, which fetches all
+  // three Google Sheet CSVs server-side and hands them back as one JSON
+  // payload (see DATA_ENDPOINT above and netlify/functions/provider-data.js).
+  const res = await fetch(DATA_ENDPOINT, { cache: "no-store" });
+  if (!res.ok) {
+    let message = "Failed to load provider data: " + res.status;
+    try {
+      const errBody = await res.json();
+      if (errBody && errBody.error) message = errBody.error;
+    } catch (_) {
+      // response wasn't JSON -- fall back to the generic message above
+    }
+    throw new Error(message);
+  }
+  const payload = await res.json();
+  const mainText = payload.main || "";
+  const legacyText = payload.legacy || "";
+  const attestationText = payload.attestation || "";
 
   const rows = parseCSV(mainText).filter(r => r.length > 1);
   rows.shift(); // drop header row
@@ -421,15 +417,15 @@ async function loadData() {
 }
 
 // Applies the "still accepting?" attestation responses (already fetched
-// as plain text -- see the Promise.all in loadData) to each provider
+// as plain text -- see loadData's fetch of DATA_ENDPOINT) to each provider
 // matched by name, either refreshing their accepting status (if they
 // attested within the last ATTESTATION_STALE_DAYS) or bumping them to
 // "Waitlist Available" (if too much time has passed since their last
 // attestation -- or since BOOTSTRAP_ATTESTATION_DATE, for someone who's
 // never attested at all). Reminder emails go out once a quarter, but the
 // staleness math itself is a rolling 100 days per person, not tied to
-// quarters. An empty/unreachable attestation feed (fetchTextOrEmpty
-// already swallowed that error) just means nothing here changes.
+// quarters. An empty/unreachable attestation feed (the Function already
+// swallowed that error and returned "") just means nothing here changes.
 function applyAttestations(providers, attestationText) {
   const rows = parseCSV(attestationText).filter(r => r.length > 1);
   if (!rows.length) return;
