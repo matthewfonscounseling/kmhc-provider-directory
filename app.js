@@ -485,6 +485,17 @@ function applyAttestations(providers, attestationText) {
 
     if (!attestation) continue; // not stale yet, nothing to apply
 
+    // An attestation should only override the main sheet's value if it's
+    // actually newer than the main sheet row's own Timestamp. Without
+    // this, a provider's displayed status can never be corrected by
+    // editing Form Responses 1/Public Data directly as long as they have
+    // *any* still-fresh attestation on file -- the old attestation answer
+    // would keep winning over the fresh manual edit. If you hand-edit
+    // someone's Accepting status directly in the sheet, bump that row's
+    // Timestamp cell to now so this comparison knows your edit is the
+    // newer, authoritative one.
+    if (attestation.timestamp < p._timestamp) continue;
+
     // A real, recent attestation proves this person is actually active --
     // even if they were originally a legacy-import entry, stop treating
     // them as a stale legacy record for sorting purposes.
